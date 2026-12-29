@@ -2117,6 +2117,10 @@ class SettingsWindow(QDialog):
             self.corner.addItem(t(CORNER_LABELS[value]), value)
         form.addRow(t("Indicator corner"), self.corner)
 
+        self.overlay_glass = QCheckBox(t("Use Liquid Glass for the indicator"))
+        form.addRow("", self.overlay_glass)
+        form.setRowVisible(self.overlay_glass, overlay.can_use_glass())
+
         self.overlay_lengths = QCheckBox(
             t("Pick the length and formality on the indicator while speaking"))
         self.overlay_lengths.setToolTip(t(
@@ -3891,6 +3895,7 @@ class SettingsWindow(QDialog):
         self.follow_pointer.setChecked(conf["overlay_follows_pointer"])
         self._sync_follow_pointer()
         self._select_data(self.corner, conf["overlay_corner"])
+        self.overlay_glass.setChecked(conf["overlay_glass"])
         self.overlay_lengths.setChecked(conf["overlay_lengths"])
         self.max_seconds.setValue(conf["max_seconds"])
         self.skip_silent.setChecked(conf["skip_silent"])
@@ -4092,6 +4097,8 @@ class SettingsWindow(QDialog):
         # the name back again does not clear a preference nobody touched.
         conf["overlay_follows_pointer"] = self.follow_pointer.isChecked()
         conf["overlay_corner"] = self.corner.currentData() or "bottom-left"
+        if overlay.can_use_glass():
+            conf["overlay_glass"] = self.overlay_glass.isChecked()
         conf["overlay_lengths"] = self.overlay_lengths.isChecked()
         conf["max_seconds"] = self.max_seconds.value()
         conf["skip_silent"] = self.skip_silent.isChecked()

@@ -6,6 +6,7 @@ save, so a setting added to one half and not the other is silently reset the
 next time anybody presses Save. That is the failure this catches.
 """
 
+import ctypes
 import json
 import os
 import sys
@@ -184,6 +185,8 @@ class Settings(DikteTest):
         # No pactl, no model lists over the network, and no modal dialogue
         # waiting for somebody to press OK.
         self.enterContext(mock.patch.object(sys, "platform", self.platform))
+        self.enterContext(mock.patch.object(
+            overlay_module.mac_window, "glass_class", return_value=self.platform == "darwin"))
         self.enterContext(only_these_tools(*self.tools))
         self.enterContext(mock.patch.dict(
             os.environ, {"XDG_CURRENT_DESKTOP": self.desktop}))
@@ -689,6 +692,18 @@ class Settings(DikteTest):
         before = dict(conf.data)
         self.window(conf)._save()
         self.assertEqual(conf.data, before)
+
+    def test_non_mac_save_keeps_glass_setting(self):
+        if self.platform == "darwin":
+            return
+        for platform in ("linux", "win32"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                conf = self.config(overlay_glass=True)
+                window = self.window(conf)
+                self.assertTrue(window.overlay_glass.isHidden())
+                window.overlay_glass.setChecked(False)
+                window._save()
+                self.assertTrue(cfg.Config()["overlay_glass"])
 
     def test_a_setting_of_your_own_survives_the_round_trip(self):
         self.write_config(self.changed)
@@ -1486,7 +1501,26 @@ class MacSettings(Settings):
     """
 
     platform = "darwin"
-    changed: ClassVar[dict] = {**CHANGED, "paste_shortcut": "cmd+shift+v"}
+    changed: ClassVar[dict] = {**CHANGED, "paste_shortcut": "cmd+shift+v", "overlay_glass": False}
+
+    def test_glass_checkbox_loads_and_saves(self):
+        self.assertTrue(cfg.Config()["overlay_glass"])
+        conf = self.config(overlay_glass=True)
+        window = self.window(conf)
+        self.assertFalse(window.overlay_glass.isHidden())
+        self.assertTrue(window.overlay_glass.isChecked())
+        window.overlay_glass.setChecked(False)
+        window._save()
+        self.assertFalse(cfg.Config()["overlay_glass"])
+
+    def test_missing_glass_class_hides_checkbox_and_preserves_value(self):
+        with mock.patch.object(overlay_module.mac_window, "glass_class", return_value=False):
+            conf = self.config(overlay_glass=True)
+            window = self.window(conf)
+            self.assertTrue(window.overlay_glass.isHidden())
+            window.overlay_glass.setChecked(False)
+            window._save()
+            self.assertTrue(cfg.Config()["overlay_glass"])
 
     def test_there_is_no_install_button_where_nothing_is_installed(self):
         window = self.window(cfg.Config())
@@ -1612,6 +1646,7 @@ class MacIndicatorWindow(DikteTest):
         super().setUp()
         from dikte import mac_window
         self.mac_window = mac_window
+        self.patch_attr(sys, "platform", "darwin")
         self.patch_attr(mac_window.QGuiApplication, "platformName",
                         staticmethod(lambda: "cocoa"))
 
@@ -1666,6 +1701,207 @@ class MacIndicatorWindow(DikteTest):
         appkit.ask_bool.assert_called_once_with(1, "accessibilityDisplayShouldReduceMotion")
         with mock.patch.object(self.mac_window, "_appkit", side_effect=OSError):
             self.assertFalse(self.mac_window.reduce_motion())
+
+    def test_glass_attaches_below_and_rebuilds_even_with_same_native_address(self):
+        api = FakeGlassAppKit()
+        widget = mock.Mock()
+        widget.winId.return_value = 10
+        with mock.patch.object(self.mac_window, "_appkit", return_value=api):
+            glass = self.mac_window.Glass()
+            self.assertTrue(glass.update(widget, 1, 2, 200, 46, .5, True, 24))
+            first = glass.view
+            self.assertEqual(api.added, [(20, first, -1, 10)])
+            self.assertEqual(api.frame, (4, 6, 200, 46))
+            self.assertEqual(api.alpha, .5)
+            self.assertTrue(glass.update(widget, 1, 2, 200, 46, .5, True, 24))
+            self.assertEqual(len(api.added), 1)
+            # Qt has destroyed the old hierarchy; retained objects stay valid.
+            api.view_parent.clear()
+            glass.detach()
+            api.parent, api.window = 21, 31
+            self.assertTrue(glass.update(widget, 1, 2, 200, 46, .5, True, 24))
+            self.assertNotEqual(first, glass.view)
+            self.assertEqual(api.released.count(first), 1)
+            self.assertIn((30, "setHasShadow:", True), api.told)
+            self.assertNotIn((31, "setHasShadow:", True), api.told)
+            glass.detach()
+            self.assertEqual(api.released.count(first), 1)
+
+    def test_detach_survives_cleanup_failure_and_releases_once(self):
+        api = FakeGlassAppKit()
+        widget = mock.Mock()
+        widget.winId.return_value = 10
+        with mock.patch.object(self.mac_window, "_appkit", return_value=api):
+            glass = self.mac_window.Glass()
+            self.assertTrue(glass.update(widget, 0, 0, 210, 48, 1, False, 24))
+            view = glass.view
+            api.fail = "removeFromSuperview"
+            api.failure = ctypes.ArgumentError
+            glass.detach()
+            glass.detach()
+            self.assertIsNone(glass.view)
+            self.assertEqual(api.released.count(view), 1)
+            self.assertEqual(api.released.count(api.parent), 1)
+            self.assertEqual(api.released.count(api.window), 1)
+
+    def test_glass_ownership_balanced_on_success_nil_and_failed_attach(self):
+        for failure in (None, "nil", "initWithFrame:", "addSubview:positioned:relativeTo:"):
+            with self.subTest(failure=failure):
+                api = FakeGlassAppKit()
+                api.fail = failure
+                widget = mock.Mock()
+                widget.winId.return_value = 10
+                with mock.patch.object(self.mac_window, "_appkit", return_value=api):
+                    glass = self.mac_window.Glass()
+                    self.assertEqual(glass.update(widget, 0, 0, 210, 48, 1, False, 24),
+                                     failure is None)
+                    glass.detach()
+                    glass.detach()
+                    self.assertIsNone(glass.view)
+                    self.assertCountEqual(api.released, api.owned)
+
+    def test_argument_error_after_attachment_cleans_up_and_falls_back(self):
+        api = FakeGlassAppKit()
+        widget = mock.Mock()
+        widget.winId.return_value = 10
+        with mock.patch.object(self.mac_window, "_appkit", return_value=api):
+            glass = self.mac_window.Glass()
+            self.assertTrue(glass.update(widget, 0, 0, 210, 48, 1, False, 24))
+            api.fail, api.failure = "setFrame:", ctypes.ArgumentError
+            self.assertFalse(glass.update(widget, 0, 0, 210, 48, 1, False, 24))
+            self.assertIsNone(glass.view)
+            self.assertCountEqual(api.released, api.owned)
+
+    def test_glass_static_properties_are_not_sent_per_frame(self):
+        api = FakeGlassAppKit()
+        widget = mock.Mock()
+        widget.winId.return_value = 10
+        with mock.patch.object(self.mac_window, "_appkit", return_value=api):
+            glass = self.mac_window.Glass()
+            self.assertTrue(glass.update(widget, 0, 0, 210, 48, 1, False, 24))
+            classes, told = list(api.classes), list(api.told)
+            self.assertTrue(glass.update(widget, 1, 2, 200, 46, .5, False, 24))
+            self.assertEqual(api.classes, classes)
+            self.assertEqual(api.told, told + [(1, "setDisableActions:", True)])
+            self.assertTrue(glass.update(widget, 1, 2, 200, 46, .5, True, 24))
+            self.assertEqual(sum(item[1] == "setAppearance:" for item in api.told), 2)
+            glass.detach()
+
+    def test_glass_falls_back_when_class_is_missing_or_transparency_reduced(self):
+        widget = mock.Mock()
+        widget.winId.return_value = 10
+        for missing, reduced in ((True, False), (False, True)):
+            api = FakeGlassAppKit(missing=missing, reduced=reduced)
+            with self.subTest(missing=missing, reduced=reduced), \
+                    mock.patch.object(self.mac_window, "_appkit", return_value=api):
+                glass = self.mac_window.Glass()
+                self.assertFalse(glass.update(widget, 0, 0, 210, 48, 1, False, 24))
+                self.assertIsNone(glass.view)
+
+    def test_glass_class_lookup_never_loads_appkit_on_other_platforms(self):
+        for platform in ("linux", "win32"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform), \
+                    mock.patch.object(self.mac_window, "_appkit") as appkit:
+                self.assertFalse(self.mac_window.glass_class())
+                appkit.assert_not_called()
+        with mock.patch.object(self.mac_window, "_appkit", side_effect=OSError):
+            self.assertFalse(self.mac_window.glass_class())
+        with mock.patch.object(self.mac_window, "_appkit", side_effect=ctypes.ArgumentError):
+            self.assertFalse(self.mac_window.glass_class())
+        with mock.patch.object(self.mac_window.QGuiApplication, "platformName", return_value="offscreen"), \
+                mock.patch.object(self.mac_window, "_appkit") as appkit:
+            self.assertFalse(self.mac_window.glass_class())
+            appkit.assert_not_called()
+
+
+class FakeGlassAppKit:
+    def __init__(self, missing=False, reduced=False):
+        self.objc = self
+        self.missing, self.reduced = missing, reduced
+        self.parent, self.window = 20, 30
+        self.view_parent = {}
+        self.added, self.released, self.owned = [], [], []
+        self.told, self.classes = [], []
+        self.fail = None
+        self.failure = RuntimeError
+        self.next_view = 50
+
+    def objc_getClass(self, name):
+        self.classes.append(name)
+        return 0 if self.missing and name == b"NSGlassEffectView" else 1
+
+    def selector(self, name):
+        return name.decode()
+
+    def shared(self, *_args):
+        return 1
+
+    def ask(self, obj, selector):
+        value = obj.value
+        if selector == "superview":
+            return self.parent if value == 10 else self.view_parent.get(value, 0)
+        if selector == "window":
+            return self.window
+        if selector == "retain":
+            self.owned.append(value)
+            return value
+        if selector == "subviews":
+            return obj.value + 100
+        if selector == "alloc":
+            self.next_view += 1
+            self.owned.append(self.next_view)
+            return self.next_view
+        return 0
+
+    def ask_rect_arg(self, obj, _selector, _rect):
+        if self.fail == _selector:
+            raise self.failure(_selector)
+        if self.fail == "nil":
+            self.released.append(obj.value)
+            return 0
+        return obj.value
+
+    def ask_rect(self, _obj, _selector):
+        return overlay_module.mac_window._Rect(3, 4, 210, 48)
+
+    def ask_bool(self, _obj, selector):
+        return self.reduced if selector == "accessibilityDisplayShouldReduceTransparency" else True
+
+    def tell_positioned(self, parent, _selector, view, position, native):
+        if self.fail == _selector:
+            raise self.failure("attach")
+        self.view_parent[view.value] = parent.value
+        self.added.append((parent.value, view.value, position, native.value))
+
+    def tell(self, obj, selector):
+        if self.fail == selector:
+            raise self.failure(selector)
+        if selector == "removeFromSuperview":
+            self.view_parent.pop(obj.value, None)
+        elif selector == "release":
+            self.released.append(obj.value)
+
+    def tell_rect(self, _obj, _selector, rect):
+        if self.fail == _selector:
+            raise self.failure(_selector)
+        self.frame = (rect.x, rect.y, rect.width, rect.height)
+
+    def tell_double(self, _obj, selector, value):
+        if selector == "setAlphaValue:":
+            self.alpha = value
+
+    def ask_string(self, *_args):
+        return 1
+
+    def ask_object(self, *_args):
+        return 1
+
+    def tell_bool(self, obj, selector, value):
+        self.told.append((obj.value, selector, value))
+        if self.fail == selector:
+            raise self.failure(selector)
+
+    tell_unsigned = tell_object = tell_bool
 
 
 class GivingTheFrontBack(DikteTest):
@@ -2083,6 +2319,163 @@ class Overlay(DikteTest):
         self.addCleanup(widget.deleteLater)
         self.addCleanup(widget.close)
         return widget
+
+    def test_glass_tracks_fade_and_width_for_both_corners_and_detaches(self):
+        for corner in ("bottom-left", "bottom-right"):
+            with self.subTest(corner=corner), \
+                    mock.patch.object(overlay_module.sys, "platform", "darwin"), \
+                    mock.patch.object(overlay_module.mac_window, "reduce_motion", return_value=False):
+                widget = self.overlay(corner=corner, glass=True)
+                widget._glass = mock.Mock()
+                widget._glass.update.return_value = True
+                widget.show_recording()
+                widget._presence_changed(.5)
+                widget._drawing_in.setStartValue(float(widget.width()))
+                widget._drawing_in.setEndValue(float(widget.width() - 60))
+                widget._drawing_in.start()
+                widget._drawing_in.setCurrentTime(50)
+                args = widget._glass.update.call_args.args
+                scale = .98
+                anchor = widget.width() if "right" in corner else 0
+                self.assertAlmostEqual(args[1], anchor + (
+                    widget._paint_offset() + .5 - anchor) * scale)
+                self.assertAlmostEqual(args[3], (widget._across() - 1) * scale)
+                self.assertAlmostEqual(args[4], (widget.height() - 1) * scale)
+                self.assertEqual(args[5], .5)
+                widget.set_glass(False)
+                widget._glass.detach.assert_called_once()
+                self.assertFalse(widget._glass_active)
+
+    def test_glass_unavailable_keeps_plain_background(self):
+        with mock.patch.object(overlay_module.sys, "platform", "darwin"), \
+                mock.patch.object(overlay_module.mac_window, "reduce_motion", return_value=True):
+            plain = self.overlay()
+            fallback = self.overlay(glass=True)
+            fallback._glass = mock.Mock()
+            fallback._glass.update.return_value = False
+            plain.show_busy("Working")
+            fallback.show_busy("Working")
+            self.assertFalse(fallback._glass_active)
+            self.assertEqual(plain.grab().toImage(), fallback.grab().toImage())
+
+    def test_glass_is_reattached_after_native_view_rebuild(self):
+        with mock.patch.object(overlay_module.sys, "platform", "darwin"), \
+                mock.patch.object(overlay_module.mac_window, "reduce_motion", return_value=True):
+            widget = self.overlay(glass=True)
+            widget._glass = mock.Mock()
+            widget._glass.update.return_value = True
+            widget.show_busy("Working")
+            self.assertTrue(widget._glass_active)
+            widget.event(QEvent(QEvent.Type.WinIdChange))
+            widget._glass.detach.assert_called_once()
+            self.assertFalse(widget._glass_active)
+            QTest.qWait(1)
+            self.assertTrue(widget._glass_active)
+            self.assertGreaterEqual(widget._glass.update.call_count, 2)
+
+    def test_destroyed_native_window_reshows_glass_without_appear(self):
+        with mock.patch.object(overlay_module.sys, "platform", "darwin"), \
+                mock.patch.object(overlay_module.mac_window, "reduce_motion", return_value=True):
+            widget = self.overlay(glass=True)
+            widget._glass = mock.Mock()
+            widget._glass.update.return_value = True
+            widget.show_busy("Working")
+            widget.destroy()
+            widget.show()
+            QTest.qWait(2)
+            self.assertTrue(widget._glass_active)
+            self.assertGreaterEqual(widget._glass.update.call_count, 2)
+
+    def test_unchanged_glass_setting_does_not_stop_a_transition(self):
+        with mock.patch.object(overlay_module, "reduce_motion", return_value=False):
+            widget = self.overlay()
+            widget.show_busy("Working")
+            widget._presence_anim.setCurrentTime(160)
+            widget.show_done("Done", 5000)
+            old = widget._old_picture
+            self.assertIsNotNone(old)
+            widget.set_glass(False)
+            self.assertIs(widget._old_picture, old)
+            self.assertNotEqual(widget._state_anim.state(),
+                                overlay_module.QAbstractAnimation.State.Stopped)
+
+    def test_applying_settings_moves_static_indicators_before_glass_sync(self):
+        from dikte import app
+        with mock.patch.object(overlay_module.sys, "platform", "darwin"), \
+                mock.patch.object(overlay_module.mac_window, "reduce_motion", return_value=True), \
+                mock.patch.object(app.hotkey, "installs_shortcuts", return_value=True):
+            paused, done = self.overlay(), self.overlay()
+            for widget in (paused, done):
+                widget._glass = mock.Mock()
+                widget._glass.update.return_value = True
+            paused.show_recording()
+            paused.set_paused(True)
+            done.show_done("Done", 5000)
+            target = mock.Mock()
+            target.conf = {"audio_cues": False, "theme": "dark", "overlay_glass": True,
+                           "overlay_corner": "bottom-left", "overlay_screen": "",
+                           "overlay_follows_pointer": False, "evdev_hotkey": False}
+            target.overlay, target.ask_overlay = paused, done
+            target.home_window = None
+            with mock.patch.object(paused, "_reposition", wraps=paused._reposition) as move_paused, \
+                    mock.patch.object(done, "_reposition", wraps=done._reposition) as move_done:
+                app.Dikte._apply_settings(target)
+                move_paused.assert_not_called()
+                move_done.assert_not_called()
+                target.conf["overlay_corner"] = "bottom-right"
+                app.Dikte._apply_settings(target)
+                move_paused.assert_called_once()
+                move_done.assert_called_once()
+                move_paused.reset_mock()
+                move_done.reset_mock()
+                target.conf["overlay_screen"] = "another screen"
+                app.Dikte._apply_settings(target)
+                move_paused.assert_called_once()
+                move_done.assert_called_once()
+            for widget in (paused, done):
+                args = widget._glass.update.call_args.args
+                self.assertEqual(widget.corner, "bottom-right")
+                self.assertTrue(widget._glass_active)
+                self.assertAlmostEqual(args[1], .5)
+                self.assertEqual(widget._paint_offset(), 0)
+                area = widget._screen().availableGeometry()
+                self.assertGreater(widget.x(), area.center().x())
+
+    def test_glass_crossfade_and_conceal_pictures_have_no_solid_background(self):
+        with mock.patch.object(overlay_module.sys, "platform", "darwin"), \
+                mock.patch.object(overlay_module.mac_window, "reduce_motion", return_value=False):
+            widget = self.overlay(glass=True)
+            widget._glass = mock.Mock()
+            widget._glass.update.return_value = True
+            widget.show_busy("Working")
+            widget._presence_anim.setCurrentTime(widget._presence_anim.duration())
+            widget.show_done("Done", 5000)
+            widget._state_anim.setCurrentTime(70)
+            self.assertEqual(widget.grab().toImage().pixelColor(100, 43).alpha(), 0)
+            widget.dismiss()
+            widget._presence_anim.setCurrentTime(60)
+            self.assertEqual(widget.grab().toImage().pixelColor(100, 43).alpha(), 0)
+
+    def test_glass_off_paints_like_the_default(self):
+        with mock.patch.object(overlay_module, "reduce_motion", return_value=True):
+            default = self.overlay()
+            off = self.overlay(glass=False)
+            default.show_busy("Working")
+            off.show_busy("Working")
+            self.assertEqual(default.grab().toImage(), off.grab().toImage())
+
+    def test_glass_enabled_on_non_mac_does_not_call_appkit_or_change_pixels(self):
+        for platform in ("linux", "win32"):
+            with self.subTest(platform=platform), \
+                    mock.patch.object(overlay_module.sys, "platform", platform), \
+                    mock.patch.object(overlay_module, "reduce_motion", return_value=True), \
+                    mock.patch.object(overlay_module.mac_window, "_appkit") as appkit:
+                plain, enabled = self.overlay(), self.overlay(glass=True)
+                plain.show_busy("Working")
+                enabled.show_busy("Working")
+                self.assertFalse(enabled._glass_active)
+                self.assertEqual(plain.grab().toImage(), enabled.grab().toImage())
+                appkit.assert_not_called()
 
     def test_it_never_takes_focus(self):
         """It appears while you are typing; stealing the keyboard would be rude."""

@@ -26,6 +26,15 @@ from tests.support import DikteTest, posix_only
 
 
 class Loading(DikteTest):
+    def test_overlay_glass_round_trip_and_invalid_value(self):
+        conf = cfg.Config()
+        self.assertIs(conf["overlay_glass"], True)
+        conf["overlay_glass"] = False
+        conf.save()
+        self.assertIs(cfg.Config()["overlay_glass"], False)
+        self.write_config({"overlay_glass": "yes"})
+        self.assertIs(cfg.Config()["overlay_glass"], True)
+
     def test_nothing_stored_yet(self):
         conf = cfg.Config()
         self.assertEqual(conf["cleanup_model"], cfg.DEFAULTS["cleanup_model"])
