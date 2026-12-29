@@ -586,6 +586,7 @@ DEFAULTS = {
     "evdev_hotkey": False,
     "overlay_corner": "bottom-left",
     "overlay_screen": "",
+    "overlay_glass": True,  # Only macOS 26 and later can use it.
     # Off, so that an indicator stays where it appeared unless it is asked to
     # keep up with the pointer. Nothing to say when a screen is named above.
     "overlay_follows_pointer": False,
@@ -720,6 +721,7 @@ def _replace_with_retry(tmp, target):
 _SHAPES = {
     "openrouter_mai_clean": bool,
     "overlay_lengths": bool,
+    "overlay_glass": bool,
     "dictionary_learning": bool,
     "profile_style": bool,
     "profile_by_app": bool,

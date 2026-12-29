@@ -313,6 +313,7 @@ TR = {
     "Move it when the active screen changes":
         "Etkin ekran değiştiğinde göstergeyi de taşı",
     "Indicator corner": "Gösterge köşesi",
+    "Use Liquid Glass for the indicator": "Göstergede Liquid Glass kullan",
     "Pick the length and formality on the indicator while speaking":
         "Konuşurken uzunluğu ve resmiyeti göstergeden seç",
     "{short}, {normal} or {long}, and {casual}, {neutral} or {formal}. "
