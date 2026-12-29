@@ -1,6 +1,7 @@
 """Hosted preview uses consecutive pieces and never owns the final request."""
 
 import array
+import itertools
 import os
 import threading
 import time
@@ -9,7 +10,7 @@ from unittest import mock
 
 from PyQt6.QtWidgets import QApplication
 
-from dikte import api, audio, draft, worker
+from dikte import api, audio, config, draft, worker
 from tests.support import (DikteTest, fake_urlopen, http_error, make_wav,
                            multipart_fields, silence, speech, tone, url_error)
 
@@ -80,23 +81,51 @@ class HostedDraft(DikteTest):
     def test_cut_pause_and_limit(self):
         frame = audio.RATE * audio.SAMPLE_WIDTH * audio.CHANNELS
         pcm = room_voice(7.5) + silence(0.5) + room_voice(2)
-        cut = draft._api_cut(levels(pcm)) * frame // 10
+        cut = draft._api_cut(levels(pcm), 7, 10) * frame // 10
         self.assertGreaterEqual(cut, int(7.5 * frame))
         self.assertLess(cut, 8 * frame)
-        self.assertGreaterEqual(draft._api_cut(levels(room_voice(10))), 80)
+        for minimum, maximum in ((3, 6), (7, 10)):
+            self.assertEqual(draft._api_cut(levels(room_voice(maximum - 0.1)),
+                                            minimum, maximum), 0)
+            self.assertGreaterEqual(draft._api_cut(levels(room_voice(maximum)),
+                                                   minimum, maximum),
+                                    (maximum - 2) * 10)
+
+    def test_provider_limits_pause_and_timer(self):
+        pcm = room_voice(3.5) + silence(0.5) + room_voice(1)
+        for provider, base_url, limits in (
+                ("openai", config.DEFAULTS["openai_base_url"] + "/", (3, 6)),
+                ("openrouter", config.DEFAULTS["openrouter_base_url"], (3, 6)),
+                ("openai", "https://example.com/v1", (7, 10)),
+                ("groq", config.DEFAULTS["groq_base_url"], (7, 10)),
+                ("custom", "https://example.com/v1", (7, 10))):
+            with self.subTest(provider=provider, base_url=base_url):
+                target = mock.Mock(provider=provider, base_url=base_url)
+                with mock.patch.object(self.conf, "transcribe_target", return_value=target):
+                    self.ctrl.start(self.rec, self.pill, 1)
+                self.assertEqual(self.ctrl._api_limits, limits)
+                self.assertEqual(self.ctrl._timer.interval(), 400)
+                self.rec._buffer = bytearray(pcm)
+                with mock.patch.object(api, "transcribe", return_value="word") as send:
+                    self.tick()
+                self.assertEqual(send.call_count, int(limits == (3, 6)))
+        with mock.patch.object(self.conf, "api_draft_ready", return_value=False), \
+                mock.patch.object(self.conf, "local_draft_ready", return_value=True):
+            self.ctrl.start(self.rec, self.pill, 2)
+        self.assertEqual(self.ctrl._timer.interval(), 1200)
 
     def test_relative_pause_noise_and_short_dip(self):
         frame = audio.RATE * audio.SAMPLE_WIDTH
         room = tone(0.5, amplitude=260, freq=80)
         pcm = room_voice(7.5) + room + room_voice(2)
-        cut = draft._api_cut(levels(pcm[:10 * frame])) * frame // 10
+        cut = draft._api_cut(levels(pcm[:10 * frame]), 7, 10) * frame // 10
         self.assertGreaterEqual(cut, int(7.5 * frame))
         self.assertLessEqual(cut, 8 * frame)
 
         dip = room_voice(7.5) + room[:frame // 10] + room_voice(1)
-        self.assertEqual(draft._api_cut(levels(dip)), 0)
+        self.assertEqual(draft._api_cut(levels(dip), 7, 10), 0)
         soft = room_voice(7.5) + tone(0.3, amplitude=3200) + room_voice(1)
-        self.assertEqual(draft._api_cut(levels(soft)), 0)
+        self.assertEqual(draft._api_cut(levels(soft), 7, 10), 0)
 
         self.feed(tone(10, amplitude=260, freq=80))
         with mock.patch.object(api, "transcribe") as send:
@@ -129,10 +158,14 @@ class HostedDraft(DikteTest):
             self.assertIn(b"RIFF", call.data)
 
     def test_sent_pieces_are_consecutive(self):
-        for seconds in (10, 15, 23):
+        for provider, seconds in itertools.product(("openrouter", "groq"), (10, 15, 23)):
             for pause in (False, True):
-                with self.subTest(seconds=seconds, pause=pause):
-                    self.ctrl.start(self.rec, self.pill, 1)
+                with self.subTest(provider=provider, seconds=seconds, pause=pause):
+                    with mock.patch.object(self.conf, "transcribe_target",
+                                           return_value=mock.Mock(
+                                               provider=provider,
+                                               base_url=config.DEFAULTS[f"{provider}_base_url"])):
+                        self.ctrl.start(self.rec, self.pill, 1)
                     data = room_voice(seconds)
                     if pause:
                         at = int(7.5 * audio.RATE * audio.SAMPLE_WIDTH)
@@ -152,6 +185,8 @@ class HostedDraft(DikteTest):
                             self.tick()
                             if self.ctrl._offset == before:
                                 break
+                    self.assertTrue(pieces)
+                    self.assertGreater(self.ctrl._offset, 0)
                     self.assertEqual(b"".join(pieces), data[:self.ctrl._offset])
 
     def test_no_overlap_and_stop(self):

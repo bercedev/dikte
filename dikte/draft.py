@@ -13,6 +13,7 @@ from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from . import audio
 from . import api
+from . import config
 from . import ggml
 from . import vad
 
@@ -20,10 +21,13 @@ WINDOW_SECONDS = 4.0
 STEP_SECONDS = 1.2
 MIN_WINDOW_SECONDS = 0.8
 SILENCE_DB = -55.0
-# Groq bills at least 10 seconds per request; 7-second pieces allow about 8
-# per minute, leaving room for the final request under its free tier's limit of 10.
+# Groq's free tier allows 10 requests per minute; 7-second pieces leave room
+# for the final request. Unknown servers use the same limits.
 API_MIN_SECONDS = 7
 API_MAX_SECONDS = 10
+API_FAST_MIN_SECONDS = 3
+API_FAST_MAX_SECONDS = 6
+API_STEP_SECONDS = 0.4
 API_CUT_SECONDS = 0.1
 API_PAUSE_WINDOWS = 3
 API_MIN_DYNAMIC_DB = 4
@@ -46,9 +50,9 @@ def _pcm_rms_db(pcm):
     return 20.0 * math.log10(rms)
 
 
-def _api_cut(levels):
-    minimum = int(API_MIN_SECONDS / API_CUT_SECONDS)
-    maximum = int(API_MAX_SECONDS / API_CUT_SECONDS)
+def _api_cut(levels, min_seconds, max_seconds):
+    minimum = int(min_seconds / API_CUT_SECONDS)
+    maximum = int(max_seconds / API_CUT_SECONDS)
     if len(levels) < minimum + API_PAUSE_WINDOWS:
         return 0
     stats = vad.analyse(levels, API_CUT_SECONDS)
@@ -199,10 +203,16 @@ class DraftPreviewController(QObject):
             self._aborter = api.Aborter() if hosted else None
             if hosted:
                 self._target = self.conf.transcribe_target()
+                self._api_limits = ((API_FAST_MIN_SECONDS, API_FAST_MAX_SECONDS)
+                                    if self._target.provider in ("openai", "openrouter")
+                                    and self._target.base_url.rstrip("/") == config.DEFAULTS[
+                                        f"{self._target.provider}_base_url"].rstrip("/")
+                                    else (API_MIN_SECONDS, API_MAX_SECONDS))
                 self._language = self.conf["language"]
                 self._silence_settings = (self.conf["silence_db"],
                                           self.conf["speech_margin_db"],
                                           self.conf["min_voiced_seconds"])
+        self._timer.setInterval(int((API_STEP_SECONDS if hosted else STEP_SECONDS) * 1000))
         self._timer.start()
 
     def flush_on_stop(self, recorder, overlay, run_id):
@@ -253,17 +263,18 @@ class DraftPreviewController(QObject):
             self._in_flight = True
             offset, aborter = self._offset, self._aborter
             target, language = self._target, self._language
+            min_seconds, max_seconds = self._api_limits
             silence_db, margin_db, min_voiced = self._silence_settings
 
         def work():
             path = None
             try:
-                size = int(API_MAX_SECONDS * audio.RATE * audio.SAMPLE_WIDTH * audio.CHANNELS)
+                size = int(max_seconds * audio.RATE * audio.SAMPLE_WIDTH * audio.CHANNELS)
                 pcm = recorder.snapshot_pcm_from(offset, size)
                 step = int(API_CUT_SECONDS * audio.RATE * audio.SAMPLE_WIDTH * audio.CHANNELS)
                 levels = [audio.chunk_levels(pcm[at:at + step])[1]
                           for at in range(0, len(pcm) - step + 1, step)]
-                windows = _api_cut(levels)
+                windows = _api_cut(levels, min_seconds, max_seconds)
                 if not windows:
                     return
                 cut = windows * step
