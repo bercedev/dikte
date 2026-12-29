@@ -32,8 +32,11 @@ what lets the tests below run on a machine that has no AppKit at all.
 import ctypes
 import ctypes.util
 import os
+import platform
+import sys
 
 from PyQt6 import QtWidgets, sip
+from PyQt6.QtCore import QThread
 from PyQt6.QtGui import QGuiApplication
 
 # NSWindowCollectionBehavior, as of the macOS these names come from:
@@ -52,6 +55,11 @@ BEHAVIOUR = CAN_JOIN_ALL_SPACES | IGNORES_CYCLE | FULL_SCREEN_AUXILIARY
 NONACTIVATING_PANEL = 1 << 7
 
 _appkit_runtime = None
+
+
+class _Rect(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double),
+                ("width", ctypes.c_double), ("height", ctypes.c_double)]
 
 
 class _AppKit:
@@ -78,6 +86,26 @@ class _AppKit:
         self.ask_of_class = self._as(ctypes.c_bool, ctypes.c_void_p)
         self.ask_of_pid = self._as(ctypes.c_void_p, ctypes.c_int)
         self.ask_with_options = self._as(ctypes.c_bool, ctypes.c_ulong)
+        if platform.machine() == "x86_64":
+            stret = ctypes.cast(objc.objc_msgSend_stret, ctypes.CFUNCTYPE(
+                None, ctypes.POINTER(_Rect), ctypes.c_void_p, ctypes.c_void_p))
+
+            def ask_rect(obj, selector):
+                rect = _Rect()
+                stret(ctypes.byref(rect), obj, selector)
+                return rect
+
+            self.ask_rect = ask_rect
+        else:
+            self.ask_rect = self._as(_Rect)
+        self.ask_rect_arg = self._as(ctypes.c_void_p, _Rect)
+        self.tell_rect = self._as(None, _Rect)
+        self.tell_double = self._as(None, ctypes.c_double)
+        self.tell_object = self._as(None, ctypes.c_void_p)
+        self.tell_positioned = self._as(None, ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p)
+        self.ask_object = self._as(ctypes.c_void_p, ctypes.c_void_p)
+        self.ask_string = self._as(ctypes.c_void_p, ctypes.c_char_p)
+        self.tell = self._as(None)
 
     def _as(self, returns, *arguments):
         return ctypes.cast(self.objc.objc_msgSend, ctypes.CFUNCTYPE(
@@ -146,6 +174,120 @@ def popup_tray_menu(menu, geometry):
         return True
     except (AttributeError, OSError, RuntimeError, ValueError):
         return False
+def glass_class():
+    """The glass class, or False where AppKit cannot provide it."""
+    if sys.platform != "darwin" or QGuiApplication.platformName() != "cocoa":
+        return False
+    try:
+        return _appkit().objc.objc_getClass(b"NSGlassEffectView") or False
+    except (AttributeError, ctypes.ArgumentError, OSError, RuntimeError, ValueError):
+        return False
+
+
+class Glass:
+    """A retained glass sibling, behind the current Qt native view."""
+
+    def __init__(self):
+        self.view = None
+        self.parent = None
+        self.window = None
+        self.api = None
+        self.available = None
+        self.dark = None
+        self.shadow = False
+        self.shadow_changed = False
+
+    def detach(self):
+        view, parent, window = self.view, self.parent, self.window
+        api, shadow_changed, shadow = self.api, self.shadow_changed, self.shadow
+        self.view = self.parent = self.window = self.api = None
+        self.shadow_changed = False
+        self.dark = None
+        if not api:
+            return
+        # The native window can be gone before QWidget emits destroyed.
+        # These retains keep its original parent and window valid for cleanup.
+        for obj, selector, value in ((window if shadow_changed else None, b"setHasShadow:", shadow),
+                                     (view, b"removeFromSuperview", None),
+                                     (view, b"release", None),
+                                     (parent, b"release", None),
+                                     (window, b"release", None)):
+            if obj:
+                try:
+                    if selector == b"setHasShadow:":
+                        api.tell_bool(ctypes.c_void_p(obj), api.selector(selector), value)
+                    else:
+                        api.tell(ctypes.c_void_p(obj), api.selector(selector))
+                except (AttributeError, ctypes.ArgumentError, OSError, RuntimeError, ValueError):
+                    pass
+
+    def reset(self):
+        self.available = None
+
+    def update(self, widget, x, y, width, height, alpha, dark, radius):
+        app = QGuiApplication.instance()
+        if (QGuiApplication.platformName() != "cocoa" or app is None
+                or QThread.currentThread() != app.thread()):
+            return False
+        try:
+            api = _appkit()
+            cls = api.objc.objc_getClass
+            sel = api.selector
+            if self.available is None:
+                available_class = glass_class()
+                workspace = api.shared(b"NSWorkspace", b"sharedWorkspace")
+                self.available = (available_class if available_class and not api.ask_bool(
+                    workspace, sel(b"accessibilityDisplayShouldReduceTransparency")) else 0)
+                self.transaction = cls(b"CATransaction")
+            if not self.available:
+                self.detach()
+                return False
+            native = ctypes.c_void_p(int(widget.winId()))
+            if not self.view:
+                parent = api.ask(native, sel(b"superview"))
+                window = api.ask(native, sel(b"window"))
+                if not parent or not window:
+                    return False
+                self.api = api
+                self.parent = api.ask(ctypes.c_void_p(parent), sel(b"retain"))
+                self.window = api.ask(ctypes.c_void_p(window), sel(b"retain"))
+                self.view = api.ask(ctypes.c_void_p(self.available), sel(b"alloc"))
+                self.view = api.ask_rect_arg(ctypes.c_void_p(self.view), sel(b"initWithFrame:"),
+                                             _Rect(0, 0, 0, 0))
+                if not self.view:
+                    self.detach()
+                    return False
+                view = ctypes.c_void_p(self.view)
+                api.tell_unsigned(view, sel(b"setStyle:"), 0)
+                self.shadow = api.ask_bool(ctypes.c_void_p(window), sel(b"hasShadow"))
+                api.tell_positioned(ctypes.c_void_p(parent), sel(b"addSubview:positioned:relativeTo:"),
+                                    view, -1, native)
+                self.shadow_changed = True
+                api.tell_bool(ctypes.c_void_p(window), sel(b"setHasShadow:"), False)
+            view = ctypes.c_void_p(self.view)
+            frame = api.ask_rect(native, sel(b"frame"))
+            transaction = ctypes.c_void_p(self.transaction)
+            api.tell(transaction, sel(b"begin"))
+            try:
+                api.tell_bool(transaction, sel(b"setDisableActions:"), True)
+                api.tell_rect(view, sel(b"setFrame:"),
+                              _Rect(frame.x + x, frame.y + y, width, height))
+                api.tell_double(view, sel(b"setCornerRadius:"), radius)
+                api.tell_double(view, sel(b"setAlphaValue:"), alpha)
+                if dark != self.dark:
+                    name = b"NSAppearanceNameDarkAqua" if dark else b"NSAppearanceNameAqua"
+                    string = api.ask_string(ctypes.c_void_p(cls(b"NSString")),
+                                            sel(b"stringWithUTF8String:"), name)
+                    appearance = api.ask_object(ctypes.c_void_p(cls(b"NSAppearance")),
+                                                sel(b"appearanceNamed:"), ctypes.c_void_p(string))
+                    api.tell_object(view, sel(b"setAppearance:"), ctypes.c_void_p(appearance))
+                    self.dark = dark
+            finally:
+                api.tell(transaction, sel(b"commit"))
+            return True
+        except (AttributeError, ctypes.ArgumentError, OSError, RuntimeError, ValueError):
+            self.detach()
+            return False
 
 
 def frontmost_pid():

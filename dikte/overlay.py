@@ -7,7 +7,7 @@ import time
 
 from PyQt6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QPoint, QPointF, QRect,
                           QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal)
-from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QPainter,
+from PyQt6.QtGui import (QColor, QCursor, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QPainter,
                          QPainterPath, QPen, QPixmap)
 from PyQt6.QtWidgets import QApplication, QLabel, QStyle, QToolTip, QWidget
 
@@ -66,6 +66,10 @@ BAR_STEP = 4.8       # the closest two of the ribbon's bars may stand beside the
 LET_GO_AFTER_MS = 300
 DRAW_IN_MS = 150     # and how long it then takes to draw in
 FADED = 0.45         # what is left of the lengths on it until then
+GLASS_RADIUS = 24
+GLASS_TRACK_ALPHA = 0.25
+GLASS_MARK_ALPHA = 0.45
+GLASS_MUTED_ALPHA = 0.75
 
 STATE_ROLES = {"recording": "rec", "asking": "ask", "meeting": "rec", "busy": "accent",
                "done": "ok", "warning": "warn", "error": "err"}
@@ -92,6 +96,10 @@ def can_offer_lengths():
     Dikte runs under XWayland wherever there is one, so this is rarely so.
     """
     return not QGuiApplication.platformName().startswith("wayland")
+
+
+def can_use_glass():
+    return bool(mac_window.glass_class())
 
 
 # KWin's interface, kept once one has been built. See _compositor_screen.
@@ -202,8 +210,12 @@ class Overlay(QWidget):
     formality_picked = pyqtSignal(str)
 
     def __init__(self, corner="bottom-left", below=None, dismissable=False,
-                 screen_name="", follow_pointer=False, theme_name=theme.DEFAULT):
+                 screen_name="", follow_pointer=False, theme_name=theme.DEFAULT, glass=False):
         super().__init__(None)
+        self._glass_enabled = glass
+        self._glass_active = False
+        self._glass = mac_window.Glass()
+        self.destroyed.connect(self._glass.detach)
         self.set_theme(theme_name)
         self.corner = corner
         self.screen_name = screen_name
@@ -318,7 +330,7 @@ class Overlay(QWidget):
         self._drawing_in = QVariantAnimation(self)
         self._drawing_in.setDuration(DRAW_IN_MS)
         self._drawing_in.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._drawing_in.valueChanged.connect(lambda _across: self.update())
+        self._drawing_in.valueChanged.connect(self._width_changed)
         self._drawing_in.finished.connect(self._drawn_in)
         self._finishing_width = False
         self.presence = 0.0
@@ -338,6 +350,57 @@ class Overlay(QWidget):
         self._state_anim.finished.connect(self._state_finished)
 
     # ---- public API --------------------------------------------------
+
+    def set_glass(self, enabled):
+        if enabled == self._glass_enabled:
+            return
+        self._glass_enabled = enabled
+        if not enabled:
+            self._glass.detach()
+            self._glass_active = False
+        elif self.isVisible():
+            self._glass.reset()
+            self._sync_glass()
+        self._old_picture = self._last_picture = None
+        self._state_anim.stop()
+        self.update()
+
+    def _width_changed(self, _value):
+        self._sync_glass()
+        self.update()
+
+    def _sync_glass(self):
+        if not self._glass_enabled or sys.platform != "darwin" or not self.isVisible():
+            return
+        scale = 0.96 + 0.04 * self.presence
+        anchor_x = self.width() if "right" in self.corner else 0
+        anchor_y = self.height() if "bottom" in self.corner else 0
+        x = anchor_x + (self._paint_offset() + 0.5 - anchor_x) * scale
+        top = anchor_y + (0.5 - anchor_y) * scale
+        height = (self.height() - 1) * scale
+        active = self._glass.update(self, x, self.height() - top - height,
+                                    (self._across() - 1) * scale, height,
+                                    self.presence, self._theme_name != "light",
+                                    GLASS_RADIUS * scale)
+        if active != self._glass_active:
+            self._glass_active = active
+            self._old_picture = self._last_picture = None
+            self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_drawing_in"):
+            self._sync_glass()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._glass_enabled:
+            QTimer.singleShot(0, self._sync_glass)
+
+    def closeEvent(self, event):
+        self._glass.detach()
+        self._glass_active = False
+        super().closeEvent(event)
 
     @property
     def follow_pointer(self):
@@ -478,6 +541,7 @@ class Overlay(QWidget):
         if immediate:
             self._presence_anim.stop()
             self.presence = 0.0
+            self._sync_glass()
             self._last_picture = None
             self.hide()
 
@@ -535,6 +599,11 @@ class Overlay(QWidget):
         self._hover("")
 
     def event(self, event):
+        if event.type() == QEvent.Type.WinIdChange and self._glass_active:
+            self._glass.detach()
+            self._glass_active = False
+            if self.isVisible():
+                QTimer.singleShot(0, self._sync_glass)
         if event.type() == QEvent.Type.ToolTip and self.choosing:
             key = self._choice_at(event.pos().x())
             boxes = self._length_boxes() + self._formality_boxes()
@@ -753,6 +822,7 @@ class Overlay(QWidget):
         self._take_clicks(False)
         if sys.platform == "darwin":
             mac_window.keep_on_screen(self)
+        self._sync_glass()
         if self._reduced_motion:
             self._drawn_in()
             return
@@ -771,6 +841,7 @@ class Overlay(QWidget):
         was_concealed = self._concealed
         if was_concealed:
             self._reduced_motion = reduce_motion()
+            self._glass.reset()
         if self.state != "busy":
             self._next_line = ""
         self._say_state()
@@ -794,6 +865,7 @@ class Overlay(QWidget):
             # then, and every time, because a window Qt rebuilt has the setting
             # again at its default.
             mac_window.keep_on_screen(self)
+        self._sync_glass()
         if self._concealed or rebuilt:
             self.raise_()
             self._concealed = False
@@ -804,6 +876,7 @@ class Overlay(QWidget):
 
     def _presence_changed(self, value):
         self.presence = float(value)
+        self._sync_glass()
         self.update()
 
     def _remember_picture(self):
@@ -874,6 +947,7 @@ class Overlay(QWidget):
         else:
             self._presence_anim.stop()
             self.presence = 0.0
+            self._sync_glass()
             self.hide()
 
     def _resize_to_content(self):
@@ -1198,6 +1272,7 @@ class Overlay(QWidget):
     # ---- painting --------------------------------------------------
 
     def set_theme(self, name):
+        self._theme_name = name
         self.colors = {key: QColor(value) for key, value in theme.palette(name).items()}
         states = (dict(rec="#D52E3F", ok="#187B4B", err="#BD2735", warn="#946000",
                        them="#2460A0", ask="#7048B4") if name == "light" else
@@ -1219,6 +1294,9 @@ class Overlay(QWidget):
             self.colors["track"].name(), accent, 0.10))
         self.colors["text_held"] = QColor(widgets.mix(
             self.colors["muted"].name(), self.colors["text"].name(), 0.4))
+        if hasattr(self, "_drawing_in"):
+            self._glass.reset()
+            self._sync_glass()
         self.update()
 
     def paintEvent(self, _event):
@@ -1252,8 +1330,9 @@ class Overlay(QWidget):
                 if self._shrinking:
                     across = self._across()
                     clip = QPainterPath()
+                    radius = GLASS_RADIUS if self._glass_active else 12
                     clip.addRoundedRect(QRectF(self._paint_offset() + 0.5, 0.5, across - 1,
-                                              self.height() - 1), 12, 12)
+                                              self.height() - 1), radius, radius)
                     layer.setClipPath(clip)
                 layer.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
                 layer.setOpacity(1.0 - eased)
@@ -1283,10 +1362,12 @@ class Overlay(QWidget):
         rect = QRectF(0.5, 0.5, across - 1, self.height() - 1)
 
         path = QPainterPath()
-        path.addRoundedRect(rect, 12, 12)
-        painter.fillPath(path, self.colors["base"])
-        painter.setPen(QPen(self.colors["border"], 1))
-        painter.drawPath(path)
+        radius = GLASS_RADIUS if self._glass_active else 12
+        path.addRoundedRect(rect, radius, radius)
+        if not self._glass_active:
+            painter.fillPath(path, self.colors["base"])
+            painter.setPen(QPen(self.colors["border"], 1))
+            painter.drawPath(path)
         painter.setClipPath(path)
 
         accent = self.colors[STATE_ROLES.get(self.state, "muted")]
@@ -1412,7 +1493,17 @@ class Overlay(QWidget):
 
     def _bar_colour(self, shaped, accent):
         color = QColor(accent if shaped > 0.04 else self.colors["muted"])
-        color.setAlphaF(0.35 + 0.65 * min(1.0, shaped * 2.2))
+        if self._glass_active and shaped <= 0.04:
+            color = self._muted_color()
+        else:
+            color.setAlphaF(0.35 + 0.65 * min(1.0, shaped * 2.2))
+        return color
+
+    def _muted_color(self):
+        if not self._glass_active:
+            return self.colors["muted"]
+        color = QColor(self.colors["text"])
+        color.setAlphaF(GLASS_MUTED_ALPHA)
         return color
 
     def _draw_waveform(self, painter, accent=None):
@@ -1453,10 +1544,14 @@ class Overlay(QWidget):
     def _draw_time(self, painter):
         font = QFont(self.font())
         font.setPointSizeF(10.0)
-        font.setFamilies(["monospace"])
+        if self._glass_active:
+            font.setFamilies(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).families())
+        else:
+            font.setFamilies(["monospace"])
         painter.setFont(font)
         # Beside the lengths the clock outranks them, unless it stands still.
-        painter.setPen(self.colors["text" if self.choosing and not self.paused else "muted"])
+        painter.setPen(self.colors["text"] if self.choosing and not self.paused
+                       else self._muted_color())
         mins, secs = divmod(int(self.seconds), 60)
         hours, mins = divmod(mins, 60)
         text = f"{hours}:{mins:02d}:{secs:02d}" if hours else f"{mins}:{secs:02d}"
@@ -1481,8 +1576,12 @@ class Overlay(QWidget):
         how the home window draws a selected tab. A pause turns the mark down
         until the pointer is back."""
         track = boxes[0][2].united(boxes[-1][2])
-        painter.setPen(QPen(self.colors["card_edge"], 1))
-        painter.setBrush(self.colors["track"])
+        track_color = QColor(self.colors["track"])
+        if self._glass_active:
+            track_color.setAlphaF(GLASS_TRACK_ALPHA)
+        painter.setPen(Qt.PenStyle.NoPen if self._glass_active
+                       else QPen(self.colors["card_edge"], 1))
+        painter.setBrush(track_color)
         painter.drawRoundedRect(track.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
         # Squeezed, the marks move apart less so that no word touches its own.
         roomy = self._styled or track.width() >= self._lengths_width()
@@ -1494,10 +1593,13 @@ class Overlay(QWidget):
             pill = box.adjusted(inset, 3, -inset, -3)
             if marked or hovered:
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(self.colors["mark" + held if marked else "lit"])
+                color = QColor(self.colors["mark" + held if marked else "lit"])
+                if self._glass_active:
+                    color.setAlphaF(GLASS_MARK_ALPHA)
+                painter.setBrush(color)
                 painter.drawRoundedRect(pill, 5.5, 5.5)
-            painter.setPen(self.colors["text" + held if marked else
-                                       "text" if hovered else "muted"])
+            painter.setPen(self.colors["text" + held if marked else "text"]
+                           if marked or hovered else self._muted_color())
             font = self._length_font(marked)
             painter.setFont(font)
             painter.drawText(box, int(Qt.AlignmentFlag.AlignCenter),
@@ -1512,7 +1614,7 @@ class Overlay(QWidget):
         """A faint cross on the right: without it there is nothing to say the
         box can be clicked away, and a feature nobody can see is not one."""
         cx, cy = self.width() - 18.0, HEIGHT / 2
-        pen = QPen(QColor(self.colors["muted"]), 1.6)
+        pen = QPen(self._muted_color(), 1.6)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1557,7 +1659,7 @@ class Overlay(QWidget):
 
     def _draw_note(self, painter):
         painter.setFont(self._note_font())
-        painter.setPen(self.colors["muted"])
+        painter.setPen(self._muted_color())
         flags = int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         for index, line in enumerate(self._note_lines()):
             box = QRectF(16, HEIGHT - 8 + index * NOTE_HEIGHT,

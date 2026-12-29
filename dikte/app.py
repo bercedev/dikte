@@ -334,6 +334,7 @@ class Dikte:
         self.overlay = Overlay(self.conf["overlay_corner"],
                                screen_name=self.conf["overlay_screen"],
                                follow_pointer=self.conf["overlay_follows_pointer"],
+                               glass=self.conf["overlay_glass"],
                                theme_name=self.conf["theme"])
         # The agent's indicator sits on top of the dictation one when both are
         # up, and drops into the corner when it is alone there.
@@ -341,6 +342,7 @@ class Dikte:
                                    dismissable=True,
                                    screen_name=self.conf["overlay_screen"],
                                    follow_pointer=self.conf["overlay_follows_pointer"],
+                                   glass=self.conf["overlay_glass"],
                                theme_name=self.conf["theme"])
         self.overlay.length_picked.connect(self._on_length_picked)
         self.overlay.formality_picked.connect(self._on_formality_picked)
@@ -2351,10 +2353,16 @@ class Dikte:
     def _apply_settings(self):
         self.cues.set_enabled(self.conf["audio_cues"])
         for indicator in (self.overlay, self.ask_overlay):
-            indicator.set_theme(self.conf["theme"])
+            moved = (indicator.corner != self.conf["overlay_corner"]
+                     or indicator.screen_name != self.conf["overlay_screen"])
             indicator.corner = self.conf["overlay_corner"]
             indicator.screen_name = self.conf["overlay_screen"]
             indicator.follow_pointer = self.conf["overlay_follows_pointer"]
+            if moved and indicator.isVisible():
+                indicator._reposition()
+                indicator.update()
+            indicator.set_theme(self.conf["theme"])
+            indicator.set_glass(self.conf["overlay_glass"])
         self._apply_local()
         if getattr(self, "home_window", None) is not None:
             self.home_window.refresh()
